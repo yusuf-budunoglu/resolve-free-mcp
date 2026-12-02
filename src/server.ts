@@ -8,6 +8,8 @@ import { buildFcpxml } from './fcpxml.ts';
 import { grabFrames, probe, runTool, type MediaInfo } from './media.ts';
 import { buildTransform, cubeText, lookDistance, samplesFrom, stats } from './colormatch.ts';
 import { CLIP_PROP_KEYS, MARKER_COLORS, deleteMarkersLua, deleteTimelineLua, setClipPropsLua } from './ops.ts';
+import { cutByTranscript, wordsFromJson, type Word } from './transcriptcut.ts';
+import { transcribeWords } from './transcribe.ts';
 import { apiDocsDir, lutRoot, stateDir } from './paths.ts';
 
 const VERSION = '0.1.0';
@@ -283,6 +285,8 @@ export function createServer(bridge = new Bridge()): McpServer {
     name: z.string().optional(),
   });
 
+  type BuildArgs = { name: string; clips: Array<z.infer<typeof clipSchema>>; fps?: number; width?: number; height?: number; out_path?: string; import: boolean };
+
   server.registerTool('build_timeline', {
     description: 'Builds a cut as an FCPXML 1.9 file from a list of clips with in/out points (main track in order, plus overlay video and audio lanes), probing each file with ffprobe. With import=true and the bridge running, it is imported into the open project and made current; otherwise the user imports it via File > Import > Timeline. Needs no scripting access, so it also works when the bridge is not running.',
     inputSchema: {
@@ -294,7 +298,9 @@ export function createServer(bridge = new Bridge()): McpServer {
       out_path: z.string().optional().describe('Where to write the .fcpxml; default the state folder.'),
       import: z.boolean().default(true),
     },
-  }, wrap(async (a: { name: string; clips: Array<z.infer<typeof clipSchema>>; fps?: number; width?: number; height?: number; out_path?: string; import: boolean }) => {
+  }, wrap((a: BuildArgs) => buildAndImport(a)));
+
+  async function buildAndImport(a: BuildArgs): Promise<Record<string, unknown>> {
     const media = new Map<string, MediaInfo>();
     for (const c of a.clips) {
       const key = path.resolve(c.path);
@@ -322,6 +328,58 @@ export function createServer(bridge = new Bridge()): McpServer {
         res.import_error = (e as Error).message;
         res.hint = 'Import it by hand: File > Import > Timeline… and pick the file above.';
       }
+    }
+    return res;
+  }
+
+  // cut by transcript -----------------------------------------------------------------------------
+
+  server.registerTool('cut_by_transcript', {
+    description: 'Cuts a talking recording by its transcript: removes retakes (keeps the LAST take of a repeated phrase), stutters, optional filler words (remove_words) and long silences (shortened to max_gap), pads cuts so words are not clipped, and guarantees pieces never overlap. Words come from `words`, a `transcript_json` file, or transcribe=true (runs scripts/transcribe.py with Python + faster-whisper; command in env RESOLVE_MCP_WHISPER, default "python"). Returns the kept segments and a readable keep/drop plan; with build=true (default) it also builds and imports a timeline like build_timeline. preview_only=true never builds.',
+    inputSchema: {
+      media: z.string().describe('Recording (video or audio) to cut.'),
+      words: z.array(z.object({ word: z.string(), start: z.number(), end: z.number() })).optional().describe('Word timings in seconds.'),
+      transcript_json: z.string().optional().describe('Path to a JSON file: [{word,start,end}], {words:[...]} or faster-whisper style {segments:[{words:[{w,s,e}]}]}.'),
+      transcribe: z.boolean().default(false).describe('Transcribe the media with faster-whisper (needs Python).'),
+      model: z.string().default('small').describe('Whisper model name for transcribe.'),
+      language: z.string().optional().describe('Language code for transcribe (default auto).'),
+      name: z.string().default('Cut by transcript').describe('Timeline name.'),
+      max_gap: z.number().min(0).default(0.28).describe('Silences longer than this are shortened to this many seconds.'),
+      pre: z.number().min(0).default(0.05).describe('Padding before a piece that follows a removed part, seconds.'),
+      post: z.number().min(0).default(0.08).describe('Padding after a piece that precedes a removed part (keeps final consonants), seconds.'),
+      remove_words: z.array(z.string()).optional().describe('Words to cut out, e.g. ["um","uh","eee"].'),
+      min_match: z.number().int().min(2).default(3).describe('Words that must repeat the start of the earlier attempt to count as a retake.'),
+      stutter: z.boolean().default(true).describe('Drop immediate word repeats ("I I I want").'),
+      build: z.boolean().default(true),
+      preview_only: z.boolean().default(false),
+      import: z.boolean().default(true),
+      fps: z.number().positive().optional(),
+      width: z.number().int().positive().optional(),
+      height: z.number().int().positive().optional(),
+      out_path: z.string().optional(),
+    },
+  }, wrap(async (a: { media: string; words?: Word[]; transcript_json?: string; transcribe: boolean; model: string; language?: string; name: string; max_gap: number; pre: number; post: number; remove_words?: string[]; min_match: number; stutter: boolean; build: boolean; preview_only: boolean; import: boolean; fps?: number; width?: number; height?: number; out_path?: string }) => {
+    const media = path.resolve(a.media);
+    let words = a.words;
+    let transcriptFile: string | undefined;
+    if (!words?.length && a.transcript_json) words = wordsFromJson(JSON.parse(await fs.readFile(path.resolve(a.transcript_json), 'utf8')));
+    if (!words?.length && a.transcribe) {
+      const t = await transcribeWords(media, a.model, a.language);
+      words = t.words;
+      const dir = path.join(stateDir(), 'transcripts');
+      await fs.mkdir(dir, { recursive: true });
+      transcriptFile = path.join(dir, `${path.basename(media).replace(/[^\w.-]+/g, '_')}.${a.model}.json`);
+      await fs.writeFile(transcriptFile, JSON.stringify(t, null, 1), 'utf8');
+    }
+    if (!words?.length) throw new Error('No words: pass `words`, `transcript_json`, or transcribe=true.');
+    const info = await probe(media);
+    const cut = cutByTranscript(words, { maxGap: a.max_gap, pre: a.pre, post: a.post, removeWords: a.remove_words, minMatch: a.min_match, stutter: a.stutter, duration: info.duration || undefined });
+    if (!cut.segments.length) throw new Error('Nothing left after cutting; check the words.');
+    const res: Record<string, unknown> = { segments: cut.segments.map((s) => ({ in: s.in, out: s.out })), kept_seconds: cut.keptSeconds, spoken_seconds: cut.sourceSeconds, plan: cut.plan };
+    if (transcriptFile) res.transcript_file = transcriptFile;
+    if (a.build && !a.preview_only) {
+      const clips = cut.segments.map((s, n) => ({ path: media, in: s.in, out: s.out, name: `${a.name} ${n + 1}` }));
+      res.timeline = await buildAndImport({ name: a.name, clips, fps: a.fps, width: a.width, height: a.height, out_path: a.out_path, import: a.import });
     }
     return res;
   }));

@@ -36,10 +36,27 @@ One call takes about a second. The current timeline and Media Pool folder are re
 | `delete_timeline` | Deletes a timeline by name (`MediaPool:DeleteTimelines`). Needs `confirm: true`. If it is the open timeline it switches to another one first, and refuses when there is none |
 | `import_subtitles` | Imports an `.srt` into the Media Pool, then tries to append it to a subtitle track of the current timeline. See the note below |
 | `build_timeline` | Clip list with in/out points → FCPXML 1.9 → imported as a timeline. Supports a main track with gaps, overlay video lanes and audio lanes (music, voice-over). Reads source timecode with ffprobe so in-points land exactly. Works without the bridge too: import the file via File > Import > Timeline |
+| `cut_by_transcript` | Cuts a talking recording by its transcript: drops retakes (keeps the last take), stutters, filler words and long pauses, then builds the timeline the same way as `build_timeline`. Returns a keep/drop plan; `preview_only` skips the build |
 | `color_match` | Matches a shot to a reference image or video and writes a 33³ `.cube` LUT, a before / after / reference preview PNG, and a distance score |
 | `apply_lut` | Puts a LUT on a grading node of timeline clips |
 | `render_start`, `render_status` | Queue and start a render, then poll it |
 | `stop_bridge` | Stops the loop inside Resolve |
+
+### Cut by transcript
+
+For a talking-head take with mistakes. You give word timings and the tool decides what to keep:
+
+- **Retakes:** when a run of words (3 or more by default, `min_match`) repeats the start of an earlier attempt, the earlier attempt is dropped. With three tries, the last one stays.
+- **Stutters:** an immediate repeat ("I I I want") keeps only the last word. Whisper often writes a stutter as one word, so check the plan if a word looks too long.
+- **Fillers:** `remove_words` such as `["um", "uh", "eee"]` are cut out.
+- **Pauses:** silences longer than `max_gap` (0.28 s) are shortened to that length. Shorter ones are left alone.
+- **Padding:** a cut next to a removed part keeps `pre` (0.05 s) before and `post` (0.08 s) after, so final consonants survive. Padding never runs into a neighbouring word, and pieces never overlap.
+
+Where the words come from, in this order: `words` (list of `{word, start, end}`), `transcript_json` (a file in that shape, `{words: [...]}`, or faster-whisper's `segments`), or `transcribe: true`. The last one runs `scripts/transcribe.py` with `python` (or the command in `RESOLVE_MCP_WHISPER`, e.g. `py -3.12`) and needs `pip install faster-whisper`. Python is optional: without it the tool says so and you can pass the words yourself. `model` defaults to `small`. The transcript is saved under `~/.resolve-free-mcp/transcripts` so you can reuse it.
+
+The answer holds the kept segments and a plan, one line per piece kept or dropped. Call it with `preview_only: true` first, read the plan, then run it again to build the timeline.
+
+Limits: it works on text, not sound, so a retake is only found when the words repeat; a retake in different words stays. Two real repeats of the same phrase in a row ("very very good") count as a stutter; set `stutter: false` to keep them. Word times come from Whisper and can be off by a few hundredths of a second.
 
 ### Color match
 
