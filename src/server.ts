@@ -12,7 +12,7 @@ import { cutByTranscript, wordsFromJson, type Word } from './transcriptcut.ts';
 import { transcribeWords } from './transcribe.ts';
 import { apiDocsDir, lutRoot, stateDir } from './paths.ts';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const LUT_SUBDIR = 'ResolveFreeMCP';
 
 type Content = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };

@@ -1,6 +1,6 @@
 {
   "name": "resolve-free-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "mcpName": "io.github.yusuf-budunoglu/resolve-free-mcp",
   "description": "MCP server that drives the FREE edition of DaVinci Resolve (21.1+, Windows included) through an in-app Lua bridge, plus FCPXML timeline building and reference color matching to .cube LUTs.",
   "license": "MIT",
