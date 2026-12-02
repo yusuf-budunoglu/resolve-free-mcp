@@ -275,6 +275,24 @@ local function hello(state)
   })
 end
 
+-- Deletes scratch timelines (_mcp_<gen>_<n>) left behind by a crashed run. Runs once at start,
+-- before any exchange of this run, so every match is a leftover. Never touches the current timeline.
+local function cleanup_scratch()
+  pcall(function()
+    local project = resolve:GetProjectManager():GetCurrentProject()
+    if not project then return end
+    local cur = project:GetCurrentTimeline()
+    local curname = cur and cur:GetName() or nil
+    local old = {}
+    for i = 1, project:GetTimelineCount() do
+      local t = project:GetTimelineByIndex(i)
+      local n = t and t:GetName()
+      if n and n ~= curname and n:match("^_mcp_%d+_%d+$") then old[#old + 1] = t end
+    end
+    if #old > 0 then project:GetMediaPool():DeleteTimelines(old) end
+  end)
+end
+
 -- main loop -------------------------------------------------------------------------------------
 
 local function main()
@@ -302,6 +320,7 @@ local function main()
     -- No project open yet (OTIO channel needs one). Retry until one is.
     while not ok do wait(1); ok = emit("gen-" .. B.gen, hello("running")) end
   end
+  cleanup_scratch()
   local own = gen_path(B.gen, ext_out())
   local ticks, bad = 0, 0
   while true do

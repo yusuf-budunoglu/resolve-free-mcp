@@ -31,6 +31,10 @@ One call takes about a second. The current timeline and Media Pool folder are re
 | `api_docs` | Searches Blackmagic's shipped scripting reference |
 | `project_info`, `list_timelines`, `timeline_items`, `media_pool` | Read the open project |
 | `import_media`, `add_marker` | Basic changes |
+| `set_clip_props` | Sets Pan, Tilt, ZoomX/ZoomY, RotationAngle, Crop*, Opacity, audio volume and other number/boolean properties on clips of a track (selected by index or all) with `TimelineItem:SetProperties`; per-clip result. Keys are validated against the documented list. Tilt negative moves the image down (measured) |
+| `delete_markers` | Deletes timeline markers by color, at one frame, or all. Needs `confirm: true`, refuses otherwise |
+| `delete_timeline` | Deletes a timeline by name (`MediaPool:DeleteTimelines`). Needs `confirm: true`. If it is the open timeline it switches to another one first, and refuses when there is none |
+| `import_subtitles` | Imports an `.srt` into the Media Pool, then tries to append it to a subtitle track of the current timeline. See the note below |
 | `build_timeline` | Clip list with in/out points → FCPXML 1.9 → imported as a timeline. Supports a main track with gaps, overlay video lanes and audio lanes (music, voice-over). Reads source timecode with ffprobe so in-points land exactly. Works without the bridge too: import the file via File > Import > Timeline |
 | `color_match` | Matches a shot to a reference image or video and writes a 33³ `.cube` LUT, a before / after / reference preview PNG, and a distance score |
 | `apply_lut` | Puts a LUT on a grading node of timeline clips |
@@ -101,7 +105,8 @@ Then:
 ## Good to know
 
 - **Studio-only features** (Magic Mask, some AI tools) open an upgrade dialog on the free edition. Any modal dialog blocks the bridge until you close it.
-- **Scratch timelines:** every exchange briefly creates and deletes a timeline named `_mcp_<n>_<m>` in the Media Pool root. If Resolve crashes mid-call, one may be left behind; delete it.
+- **Scratch timelines:** every exchange briefly creates and deletes a timeline named `_mcp_<n>_<m>` in the Media Pool root. If Resolve crashes mid-call, one may be left behind; the bridge deletes any leftover `_mcp_<n>_<m>` timeline once when it starts (never the open one).
+- **Subtitles:** Blackmagic's scripting reference documents no call that places an SRT on a subtitle track (`Timeline:ImportIntoTimeline` is AAF only). `import_subtitles` imports the file into the Media Pool, then tries `MediaPool:AppendToTimeline` onto a subtitle track and checks whether a subtitle item appeared. This path is untested against a live Resolve: if the result says `placed: false`, the SRT is in the Media Pool and has to be dragged onto the subtitle track by hand (a stray clip the attempt may have put on a normal track is removed again).
 - **Renders:** Resolve refuses timeline exports while it renders, so the bridge holds its answer until the render ends. A long render can outlast the tool timeout; the next call picks up the late answer.
 - **LUT folder:** `Graph:SetLUT` only loads LUTs from Resolve's LUT folder. `color_match` and `apply_lut` copy into `<LUT folder>/ResolveFreeMCP/`. On Windows that is under `C:\ProgramData`, which may need write access.
 - **Files:** the server and bridge talk through `~/.resolve-free-mcp` (override with `RESOLVE_MCP_STATE_DIR`). Nothing goes over the network.

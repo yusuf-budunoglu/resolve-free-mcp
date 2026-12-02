@@ -7,6 +7,7 @@ import { bridgeInstalled, installBridge } from './install.ts';
 import { buildFcpxml } from './fcpxml.ts';
 import { grabFrames, probe, runTool, type MediaInfo } from './media.ts';
 import { buildTransform, cubeText, lookDistance, samplesFrom, stats } from './colormatch.ts';
+import { CLIP_PROP_KEYS, MARKER_COLORS, deleteMarkersLua, deleteTimelineLua, setClipPropsLua } from './ops.ts';
 import { apiDocsDir, lutRoot, stateDir } from './paths.ts';
 
 const VERSION = '0.1.0';
@@ -201,6 +202,75 @@ export function createServer(bridge = new Bridge()): McpServer {
   }, wrap(async (a: { frame: number; color: string; name: string; note: string; duration: number; timeline?: string }) => bridge.lua(`${LUA_NEED_PROJECT}
     ${timelineByName(a.timeline)}
     return { added = tl:AddMarker(${a.frame}, ${luaStr(a.color)}, ${luaStr(a.name)}, ${luaStr(a.note)}, ${a.duration}) }`)));
+
+  server.registerTool('set_clip_props', {
+    description: `Sets transform/crop/composite/audio properties on timeline clips (current timeline) with TimelineItem:SetProperties, all keys of one clip applied or none. Allowed keys: ${Object.keys(CLIP_PROP_KEYS).join(', ')}. Ranges per Blackmagic: ZoomX/ZoomY 0-100, Opacity 0-100, RotationAngle -360..360, Pan/Tilt in pixels. Measured: Tilt negative = image moves down. Returns per-clip success.`,
+    inputSchema: {
+      track_type: z.enum(['video', 'audio']).default('video'),
+      track: z.number().int().min(1).default(1),
+      items: z.union([z.literal('all'), z.array(z.number().int().min(1)).min(1)]).default('all').describe('1-based clip indices on the track (as in timeline_items), or "all".'),
+      props: z.record(z.union([z.number(), z.boolean()])).describe('e.g. { "ZoomX": 1.2, "ZoomY": 1.2, "Tilt": -40 }'),
+    },
+  }, wrap(async (a: { track_type: 'video' | 'audio'; track: number; items: 'all' | number[]; props: Record<string, number | boolean> }) => {
+    const body = setClipPropsLua(a.track_type, a.track, a.items, a.props);
+    return bridge.lua(`${LUA_NEED_PROJECT}
+      ${timelineByName()}
+      ${body}`, 60000);
+  }));
+
+  server.registerTool('delete_markers', {
+    description: 'Deletes timeline markers: all of one color, the one at a frame, or every marker. Destructive: needs confirm=true, and refuses without it.',
+    inputSchema: {
+      color: z.enum(MARKER_COLORS).optional(),
+      frame: z.number().int().min(0).optional().describe('Frame as used by add_marker (0 = first frame of the timeline).'),
+      all: z.boolean().optional().describe('Delete every marker.'),
+      timeline: z.string().optional().describe('Timeline name; default the current one.'),
+      confirm: z.boolean().optional(),
+    },
+    annotations: { destructiveHint: true },
+  }, wrap(async (a: { color?: string; frame?: number; all?: boolean; timeline?: string; confirm?: boolean }) => {
+    const body = deleteMarkersLua(a);
+    return bridge.lua(`${LUA_NEED_PROJECT}
+      ${timelineByName(a.timeline)}
+      ${body}`);
+  }));
+
+  server.registerTool('delete_timeline', {
+    description: 'Deletes a timeline by name (MediaPool:DeleteTimelines). Destructive: needs confirm=true. If it is the open timeline, Resolve first switches to another timeline; with none to switch to, it refuses.',
+    inputSchema: { name: z.string().min(1), confirm: z.boolean().optional() },
+    annotations: { destructiveHint: true },
+  }, wrap(async (a: { name: string; confirm?: boolean }) => bridge.lua(`${LUA_NEED_PROJECT}
+    ${deleteTimelineLua(a.name, a.confirm)}`)));
+
+  server.registerTool('import_subtitles', {
+    description: 'Imports an .srt into the Media Pool and tries to put it on a subtitle track of the current timeline (adds the track if missing, appends at the timeline start). The scripting reference documents no way to place an SRT, so placement is attempted with MediaPool:AppendToTimeline and checked: the result says placed=true or false. When false, the SRT is in the Media Pool and has to be dragged onto a subtitle track by hand.',
+    inputSchema: { path: z.string().min(1).describe('Path to the .srt file.'), place: z.boolean().default(true) },
+  }, wrap(async (a: { path: string; place: boolean }) => {
+    const file = path.resolve(a.path);
+    await fs.access(file).catch(() => { throw new Error(`file not found: ${file}`); });
+    return bridge.lua(`${LUA_NEED_PROJECT}
+      local mp = p:GetMediaPool()
+      local items = mp:ImportMedia({ { FilePath = ${luaStr(fwd(file))} } }) or {}
+      local item = items[1]
+      if not item then error("ImportMedia did not import the file") end
+      local res = { media_pool_item = item:GetName(), placed = false }
+      local tl = p:GetCurrentTimeline()
+      if ${a.place ? 'true' : 'false'} and tl then
+        if tl:GetTrackCount("subtitle") == 0 then tl:AddTrack("subtitle") end
+        local before = #(tl:GetItemListInTrack("subtitle", 1) or {})
+        local appended = mp:AppendToTimeline({ { mediaPoolItem = item, recordFrame = tl:GetStartFrame() } }) or {}
+        res.placed = #(tl:GetItemListInTrack("subtitle", 1) or {}) > before
+        if not res.placed and #appended > 0 then
+          tl:DeleteClips(appended)
+          res.note = "AppendToTimeline put the SRT on a non-subtitle track; that was undone"
+        elseif not res.placed then
+          res.note = "AppendToTimeline did not place the SRT"
+        end
+      elseif ${a.place ? 'true' : 'false'} then
+        res.note = "no current timeline"
+      end
+      return res`, 60000);
+  }));
 
   // FCPXML timeline -------------------------------------------------------------------------------
 
