@@ -295,6 +295,14 @@ end
 
 -- main loop -------------------------------------------------------------------------------------
 
+local function rendering()
+  local ok, r = pcall(function()
+    local p = resolve:GetProjectManager():GetCurrentProject()
+    return p and p:IsRenderingInProgress()
+  end)
+  return ok and r == true
+end
+
 local function main()
   local function api(o)
     if type(o) ~= "table" and type(o) ~= "userdata" then return nil end
@@ -352,11 +360,26 @@ local function main()
         end
       end
       if res then
-        -- Exporting can fail while Resolve is busy (a render in progress, measured): keep trying
-        -- for up to 10 minutes, or the server would wait on an answer that never comes.
+        -- Resolve refuses Timeline:Export while a render runs (measured), and the OTIO channel
+        -- answers through an export. So while rendering the answer is held without touching
+        -- Resolve (no scratch timelines are created and deleted meanwhile) and sent once the render
+        -- ends, however long that takes. Other failures are retried for up to 10 minutes. The server
+        -- treats the silence as "rendering" and does not wait on it.
         local name, text = "resp-" .. B.gen .. "-" .. B.seq, answer(res)
-        local t0 = now()
-        while not emit(name, text) and now() - t0 < 600 do wait(0.5) end
+        local t0, sent, held = now(), false, 0
+        while not sent do
+          if B.channel == "otio" and rendering() then
+            held = held + 1
+            wait(1)
+            if held % 10 == 0 and (not exists(own) or gen_exists(B.gen + 1)) then return end
+          else
+            sent = emit(name, text)
+            if not sent then
+              if now() - t0 > 600 then break end
+              wait(0.5)
+            end
+          end
+        end
         B.seq = B.seq + 1
         bad = 0
         if req and req.op == "stop" then return end
