@@ -30,7 +30,9 @@ if (cmd === 'install') {
   await installBridge().catch(() => undefined);
   const server = createServer();
   await server.connect(new StdioServerTransport());
+} else if (cmd === '--help' || cmd === '-h' || cmd === 'help') {
+  console.log('usage: resolve-free-mcp [serve | install | status | lua "<code>"]');
 } else {
-  console.error('usage: node src/cli.ts [serve | install | status | lua "<code>"]');
+  console.error('usage: resolve-free-mcp [serve | install | status | lua "<code>"]');
   process.exit(2);
 }

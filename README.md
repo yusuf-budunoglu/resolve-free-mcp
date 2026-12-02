@@ -2,7 +2,11 @@
 
 Let Claude (or any MCP client) drive the **free** edition of DaVinci Resolve, Windows included. It also builds timelines from a clip list (FCPXML) and matches the look of your shot to a reference frame as a `.cube` LUT.
 
+<!-- ![demo](docs/demo.gif) -->
+
 Tested end to end on **DaVinci Resolve 21.2.0.6 free, Windows 11**: status, project reading, FCPXML import, color match, LUT on a clip node, render.
+
+macOS and Linux paths exist in the code (Scripts folder, LUT folder, API docs) but are **untested**. Reports and fixes are welcome.
 
 ## Why this exists
 
@@ -46,19 +50,18 @@ The LUT is display-referred: it maps Rec.709 video as ffmpeg decodes it. For log
 
 ## Setup
 
-You need [Node.js](https://nodejs.org) 22.18 or newer (it runs the TypeScript directly, no build step), [ffmpeg](https://ffmpeg.org) on your PATH, and DaVinci Resolve 21.1 or newer, free or Studio.
+You need [Node.js](https://nodejs.org) 22.18 or newer, [ffmpeg](https://ffmpeg.org) on your PATH, and DaVinci Resolve 21.1 or newer, free or Studio.
+
+Install the Lua bridge into Resolve:
 
 ```sh
-git clone https://github.com/yusuf-budunoglu/resolve-free-mcp
-cd resolve-free-mcp
-npm install
-node src/cli.ts install
+npx -y resolve-free-mcp install
 ```
 
-Register it with your client. For Claude Code:
+Register the server with your client. For Claude Code:
 
 ```sh
-claude mcp add resolve-free -- node /absolute/path/to/resolve-free-mcp/src/cli.ts serve
+claude mcp add resolve-free -- npx -y resolve-free-mcp serve
 ```
 
 Claude Desktop (`claude_desktop_config.json`):
@@ -67,12 +70,26 @@ Claude Desktop (`claude_desktop_config.json`):
 {
   "mcpServers": {
     "resolve-free": {
-      "command": "node",
-      "args": ["C:/absolute/path/to/resolve-free-mcp/src/cli.ts", "serve"]
+      "command": "npx",
+      "args": ["-y", "resolve-free-mcp", "serve"]
     }
   }
 }
 ```
+
+### From source
+
+This runs the TypeScript directly, no build step.
+
+```sh
+git clone https://github.com/yusuf-budunoglu/resolve-free-mcp
+cd resolve-free-mcp
+npm install
+node src/cli.ts install
+claude mcp add resolve-free -- node /absolute/path/to/resolve-free-mcp/src/cli.ts serve
+```
+
+For Claude Desktop, use `"command": "node"` and `"args": ["C:/absolute/path/to/resolve-free-mcp/src/cli.ts", "serve"]`.
 
 Then:
 

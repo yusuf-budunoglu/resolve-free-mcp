@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.yusuf-budunoglu/resolve-free-mcp",
+  "title": "DaVinci Resolve (free edition)",
+  "description": "Drive the free edition of DaVinci Resolve from Claude: Lua bridge, FCPXML timelines, reference color match to .cube LUTs.",
+  "repository": {
+    "url": "https://github.com/yusuf-budunoglu/resolve-free-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "resolve-free-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ]
+    }
+  ]
+}
