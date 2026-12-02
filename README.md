@@ -42,7 +42,7 @@ All of it runs in Oklab:
 3. **Saturation ceiling:** a soft limit at the reference's own saturation, applied only to chroma the transform added.
 4. **Skin protection:** skin tones keep most of their own color and brightness (`protect_skin`, default 0.7). Without it, a cold reference turns faces grey and beards orange.
 
-The LUT is display-referred: it maps Rec.709 video as ffmpeg decodes it. For log footage, convert to Rec.709 first and match that.
+The LUT is display-referred: it maps Rec.709 video as ffmpeg decodes it. For Apple Log footage pass `target_log: "apple_log"` (default `none`): the target frames are converted to Rec.709 display before matching (Apple Log inverse OETF, Rec.2020 to Rec.709 matrix, soft-clipped highlights, Rec.709 OETF), and the same conversion is composed into the cube. The LUT therefore takes Apple Log footage in and gives the matched look out, so put it on a node that sees the untouched Apple Log clip, with no color space transform before it. Other log formats still need converting to Rec.709 first.
 
 ## Setup
 
@@ -85,7 +85,7 @@ Then:
 
 - **Studio-only features** (Magic Mask, some AI tools) open an upgrade dialog on the free edition. Any modal dialog blocks the bridge until you close it.
 - **Scratch timelines:** every exchange briefly creates and deletes a timeline named `_mcp_<n>_<m>` in the Media Pool root. If Resolve crashes mid-call, one may be left behind; delete it.
-- **Renders:** Resolve refuses timeline exports while it renders, so the bridge holds its answer until the render ends. A long render can outlast the tool timeout; the next call picks up the late answer.
+- **Renders:** Resolve refuses timeline exports while it renders, and the OTIO channel answers through an export, so during a render the bridge cannot answer anything. `render_start` therefore queues the job first (answered normally), then starts it and returns `rendering: true` without waiting; `render_status` returns the same while the render runs, with no progress figure, and the real status once it has ended. The bridge holds the start answer without touching Resolve and delivers it when the render finishes, however long that takes; the server picks it up as a late answer. Only a server restarted mid-render falls back to a plain timeout error. On the `file` channel nothing is held.
 - **LUT folder:** `Graph:SetLUT` only loads LUTs from Resolve's LUT folder. `color_match` and `apply_lut` copy into `<LUT folder>/ResolveFreeMCP/`. On Windows that is under `C:\ProgramData`, which may need write access.
 - **Files:** the server and bridge talk through `~/.resolve-free-mcp` (override with `RESOLVE_MCP_STATE_DIR`). Nothing goes over the network.
 

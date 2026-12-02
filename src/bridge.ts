@@ -156,6 +156,14 @@ export class Bridge {
     return false;
   }
 
+  /** True while a request has been sent and its answer has not arrived (e.g. held during a render). */
+  async unanswered(): Promise<boolean> {
+    const h = await this.hello();
+    if (!h) return false;
+    const seq = await this.readSeq(h.gen);
+    return seq.pending !== undefined && (await this.tryRead(h, seq.pending)) === undefined;
+  }
+
   private async callNow(op: 'run' | 'ping' | 'stop', code: string, timeoutMs: number): Promise<Answer> {
     const h = await this.hello();
     if (!h) throw new BridgeError('not_running', 'the bridge has never started', START_HINT);

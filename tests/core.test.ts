@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildFcpxml, frameDuration, timecodeSeconds } from '../src/fcpxml.ts';
 import { probe, grabFrames, type MediaInfo } from '../src/media.ts';
-import { buildTransform, cubeText, lookDistance, oklabToSrgb, samplesFrom, srgbToOklab, stats } from '../src/colormatch.ts';
+import { appleLogToLinear, appleLogToRec709, buildTransform, cubeText, lookDistance, oklabToSrgb, samplesFrom, srgbToOklab, stats } from '../src/colormatch.ts';
 import { otioNotes, otioRequest, payloadFromOtio } from '../src/otio.ts';
 import { Bridge, requestChunk } from '../src/bridge.ts';
 
@@ -120,4 +120,79 @@ test('bridge client against a fake file-channel bridge', async () => {
   stop = true;
   await fake;
   assert.match(requestChunk('id', 'run', 'x'), /codehex = "78"/);
+});
+
+// What the Lua bridge's otio_emit leaves behind after Timeline:Export(EXPORT_OTIO): an empty
+// timeline whose one marker carries the answer as "MCP1 <hex>" under metadata.Resolve_OTIO.Note.
+function exportedAnswer(payload: object): string {
+  return JSON.stringify({
+    OTIO_SCHEMA: 'Timeline.1', name: '_mcp_2_1', metadata: {},
+    tracks: {
+      OTIO_SCHEMA: 'Stack.1', name: 'tracks', metadata: {}, children: [],
+      markers: [{
+        OTIO_SCHEMA: 'Marker.2', name: 'MCP', color: 'BLUE',
+        metadata: { Resolve_OTIO: { Keywords: [], Note: `MCP1 ${Buffer.from(JSON.stringify(payload)).toString('hex')}` } },
+        marked_range: { OTIO_SCHEMA: 'TimeRange.1', start_time: { OTIO_SCHEMA: 'RationalTime.1', rate: 24, value: 0 }, duration: { OTIO_SCHEMA: 'RationalTime.1', rate: 24, value: 1 } },
+      }],
+    },
+  });
+}
+
+test('bridge client against a fake otio-channel bridge', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rfm-otio-'));
+  await fs.writeFile(path.join(dir, 'gen-1.otio'), exportedAnswer({ gen: 1, state: 'running', version: '0.1.0' }));
+  const b = new Bridge(dir);
+  const h = await b.hello();
+  assert.equal(h?.gen, 1);
+  assert.equal(h?.channel, 'otio');
+  let stop = false;
+  const fake = (async () => {
+    let n = 1;
+    while (!stop) {
+      const src = await fs.readFile(path.join(dir, `req-1-${n}.otio`), 'utf8').catch(() => undefined);
+      if (src) {
+        // like the Lua: read the MCPReq marker note, which is a Lua chunk with id and codehex
+        const chunk = otioNotes(src)[0]!;
+        const id = /id = "([0-9a-f]+)"/.exec(chunk)![1];
+        const code = Buffer.from(/codehex = "([0-9a-f]*)"/.exec(chunk)![1]!, 'hex').toString();
+        const out = path.join(dir, `resp-1-${n}.otio`);
+        await fs.writeFile(`${out}.tmp`, exportedAnswer({ v: 1, id, seq: n, ok: true, result: code }));
+        await fs.rename(`${out}.tmp`, out);
+        n++;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  })();
+  assert.equal((await b.call('run', 'return "ü"')).result, 'return "ü"');
+  assert.equal(await b.lua('second'), 'second');
+  assert.equal(await b.unanswered(), false);
+  stop = true;
+  await fake;
+  // an answer that arrives after a timeout is matched by its seq
+  await assert.rejects(b.call('run', 'slow', 150), /no answer/);
+  assert.equal(await b.unanswered(), true);
+  await fs.writeFile(path.join(dir, 'resp-1-3.otio'), exportedAnswer({ ok: true, seq: 3, result: 'late' }));
+  assert.equal(await b.unanswered(), false);
+});
+
+test('apple log curve', () => {
+  // Apple Log Profile white paper: 18% grey encodes to about 0.488
+  assert.ok(Math.abs(appleLogToLinear(0.4882) - 0.18) < 0.002, String(appleLogToLinear(0.4882)));
+  assert.ok(Math.abs(appleLogToLinear(0) - -0.05641088) < 1e-9);
+  // continuous at the toe/log join (Pt ~ 0.2086)
+  assert.ok(Math.abs(appleLogToLinear(0.2085) - appleLogToLinear(0.2087)) < 1e-3);
+  let prev = -Infinity;
+  for (let i = 0; i <= 1000; i++) {
+    const v = appleLogToLinear(i / 1000);
+    assert.ok(v >= prev, `not monotonic at ${i}`);
+    prev = v;
+  }
+  // grey card lands on a plausible Rec.709 code (~0.41), neutral stays neutral, output stays in range
+  const g = appleLogToRec709(0.4882, 0.4882, 0.4882);
+  assert.ok(Math.abs(g[0] - 0.409) < 0.02, String(g));
+  assert.ok(Math.abs(g[0] - g[1]) < 0.01 && Math.abs(g[1] - g[2]) < 0.01);
+  for (const c of [0, 0.3, 1]) appleLogToRec709(c, 1 - c, c).forEach((v) => assert.ok(v >= 0 && v <= 1));
+  // the sample path converts too: an 8-bit grey code of 124 (0.486) is a mid grey in Rec.709
+  const a = samplesFrom({ width: 1, height: 1, frames: [new Uint8Array([124, 124, 124])] }, 10, 'apple_log');
+  assert.ok(a.L[0]! > 0.47 && a.L[0]! < 0.56, String(a.L[0]));
 });

@@ -259,28 +259,29 @@ export function createServer(bridge = new Bridge()): McpServer {
   // color -----------------------------------------------------------------------------------------
 
   server.registerTool('color_match', {
-    description: 'Matches the look of a target shot to a reference (image or video): lightness distribution, per-tone tint and color spread in Oklab, with a soft saturation ceiling. Writes a 3D .cube LUT and a before | after | reference preview PNG, and reports how far the target was from the reference before and after (lower is closer). The LUT maps display (Rec.709) footage; for log footage convert to Rec.709 first and match that. With install=true the LUT is copied into Resolve\'s LUT folder so apply_lut can use it.',
+    description: 'Matches the look of a target shot to a reference (image or video): lightness distribution, per-tone tint and color spread in Oklab, with a soft saturation ceiling. Writes a 3D .cube LUT and a before | after | reference preview PNG, and reports how far the target was from the reference before and after (lower is closer). By default the LUT maps display (Rec.709) footage. With target_log="apple_log" the target is converted from Apple Log to Rec.709 before matching and the LUT takes Apple Log footage in (no separate conversion needed on the node). With install=true the LUT is copied into Resolve\'s LUT folder so apply_lut can use it.',
     inputSchema: {
       reference: z.string().describe('Reference image or video (the look to copy).'),
       target: z.string().describe('Your shot: video or a still exported from Resolve.'),
       name: z.string().default('match').describe('LUT file name without extension.'),
       strength: z.number().min(0).max(1).default(1),
       protect_skin: z.number().min(0).max(1).default(0.7).describe('How much skin tones keep their own color and brightness (0 = match them fully).'),
+      target_log: z.enum(['apple_log', 'none']).default('none').describe('Encoding of the target footage. apple_log: the LUT maps Apple Log input to the matched look.'),
       size: z.number().int().min(17).max(65).default(33),
       frames: z.number().int().min(1).max(120).default(24).describe('Frames sampled from each video.'),
       out_dir: z.string().optional(),
       install: z.boolean().default(true),
     },
-  }, wrap(async (a: { reference: string; target: string; name: string; strength: number; protect_skin: number; size: number; frames: number; out_dir?: string; install: boolean }) => {
+  }, wrap(async (a: { reference: string; target: string; name: string; strength: number; protect_skin: number; target_log: 'apple_log' | 'none'; size: number; frames: number; out_dir?: string; install: boolean }) => {
     const [rf, tf] = await Promise.all([grabFrames(path.resolve(a.reference), a.frames), grabFrames(path.resolve(a.target), a.frames)]);
-    const ref = samplesFrom(rf), tgt = samplesFrom(tf);
+    const ref = samplesFrom(rf), tgt = samplesFrom(tf, undefined, a.target_log);
     const t = buildTransform(tgt, ref, a.strength, a.protect_skin);
     const before = stats(tgt), after = stats(tgt, t), refStats = stats(ref);
     const safe = a.name.replace(/[^\w.-]+/g, '_');
     const dir = path.resolve(a.out_dir ?? path.join(stateDir(), 'luts'));
     await fs.mkdir(dir, { recursive: true });
     const cube = path.join(dir, `${safe}.cube`);
-    await fs.writeFile(cube, cubeText(t, a.size, `match ${path.basename(a.reference)}`), 'utf8');
+    await fs.writeFile(cube, cubeText(t, a.size, `match ${path.basename(a.reference)}`, a.target_log), 'utf8');
 
     const preview = path.join(dir, `${safe}_preview.png`);
     let previewError: string | undefined;
@@ -346,8 +347,17 @@ export function createServer(bridge = new Bridge()): McpServer {
 
   // render ----------------------------------------------------------------------------------------
 
+  // The OTIO channel answers through a timeline export, which Resolve refuses while rendering, so
+  // during a render the bridge cannot answer at all. After StartRendering we therefore stop
+  // waiting and report "rendering"; the held answer is picked up as a late answer by the next call.
+  let renderJob: string | undefined;
+  const rendering = (extra: object = {}) => ({
+    rendering: true, job_id: renderJob, ...extra,
+    note: 'Resolve is rendering and cannot answer scripting calls until the render ends (progress is not readable meanwhile on the otio channel). Call render_status again later.',
+  });
+
   server.registerTool('render_start', {
-    description: 'Queues the current timeline for render and starts it without waiting. Poll render_status with the returned job id. Optionally loads a render preset first (e.g. "YouTube - 1080p", "H.264 Master").',
+    description: 'Queues the current timeline for render and starts it without waiting. Resolve cannot answer scripting calls while it renders, so progress is only available after the render ends: poll render_status later. Optionally loads a render preset first (e.g. "YouTube - 1080p", "H.264 Master").',
     inputSchema: {
       target_dir: z.string(),
       name: z.string().min(1),
@@ -357,26 +367,48 @@ export function createServer(bridge = new Bridge()): McpServer {
     },
   }, wrap(async (a: { target_dir: string; name: string; preset?: string; format?: string; codec?: string }) => {
     await fs.mkdir(path.resolve(a.target_dir), { recursive: true });
-    return bridge.lua(`${LUA_NEED_PROJECT}
+    if (renderJob && await bridge.unanswered()) return rendering();
+    // Two calls: the job id is answered before the render starts, while the bridge can still answer.
+    const queued = await bridge.lua<{ job_id: string; format: unknown }>(`${LUA_NEED_PROJECT}
       ${a.preset ? `if not p:LoadRenderPreset(${luaStr(a.preset)}) then error("render preset not found: " .. ${luaStr(a.preset)}) end` : ''}
       ${a.format && a.codec ? `if not p:SetCurrentRenderFormatAndCodec(${luaStr(a.format)}, ${luaStr(a.codec)}) then error("format/codec rejected") end` : ''}
       p:SetRenderSettings({ TargetDir = ${luaStr(fwd(a.target_dir))}, CustomName = ${luaStr(a.name)} })
       local id = p:AddRenderJob()
       if not id or id == "" then error("AddRenderJob failed") end
-      local started = p:StartRendering(id)
-      return { job_id = id, started = started, format = p:GetCurrentRenderFormatAndCodec() }`, 60000);
+      return { job_id = id, format = p:GetCurrentRenderFormatAndCodec() }`, 60000);
+    renderJob = queued.job_id;
+    try {
+      const s = await bridge.lua<{ started: boolean }>(`${LUA_NEED_PROJECT}
+        return { started = p:StartRendering(${luaStr(queued.job_id)}) and true or false }`, 15000);
+      if (!s.started) { renderJob = undefined; throw new Error('StartRendering refused the job (see Resolve for a dialog)'); }
+      return { job_id: queued.job_id, started: true, format: queued.format };
+    } catch (e) {
+      // No answer after StartRendering means the render began and the answer is held.
+      if (e instanceof BridgeError && e.code === 'timeout') return rendering({ started: true, format: queued.format });
+      throw e;
+    }
   }));
 
   server.registerTool('render_status', {
-    description: 'Progress of a render job (or of all jobs when no id is given).',
+    description: 'Progress of a render job (or of all jobs when no id is given). While Resolve is rendering it cannot answer, so this returns {rendering: true} without progress; call again later and the real status comes once the render has ended.',
     inputSchema: { job_id: z.string().optional() },
     annotations: { readOnlyHint: true },
-  }, wrap(async ({ job_id }: { job_id?: string }) => bridge.lua(`${LUA_NEED_PROJECT}
-    local function one(id) local s = p:GetRenderJobStatus(id) or {}; s.job_id = id; return s end
-    if ${job_id ? 'true' : 'false'} then return { rendering = p:IsRenderingInProgress(), job = one(${luaStr(job_id ?? '')}) } end
-    local jobs = {}
-    for _, j in ipairs(p:GetRenderJobList() or {}) do jobs[#jobs + 1] = one(j.JobId) end
-    return { rendering = p:IsRenderingInProgress(), jobs = jobs }`)));
+  }, wrap(async ({ job_id }: { job_id?: string }) => {
+    if (renderJob && await bridge.unanswered()) return rendering();
+    try {
+      const r = await bridge.lua<{ rendering?: boolean }>(`${LUA_NEED_PROJECT}
+        local function one(id) local s = p:GetRenderJobStatus(id) or {}; s.job_id = id; return s end
+        if ${job_id ? 'true' : 'false'} then return { rendering = p:IsRenderingInProgress(), job = one(${luaStr(job_id ?? '')}) } end
+        local jobs = {}
+        for _, j in ipairs(p:GetRenderJobList() or {}) do jobs[#jobs + 1] = one(j.JobId) end
+        return { rendering = p:IsRenderingInProgress(), jobs = jobs }`, 15000);
+      if (!r.rendering) renderJob = undefined;
+      return r;
+    } catch (e) {
+      if (renderJob && e instanceof BridgeError && (e.code === 'timeout' || e.code === 'busy')) return rendering();
+      throw e;
+    }
+  }));
 
   return server;
 }

@@ -11,6 +11,9 @@
 //     brightness (protect_skin, default 0.7).
 // Frames are read as display-referred sRGB/Rec.709 video. The LUT maps what ffmpeg decodes, so it
 // belongs on a node that sees the clip the way it plays back (Rec.709 timeline, no log input).
+// For Apple Log footage (target_log = "apple_log") the target frames are first converted to
+// Rec.709 display (appleLogToRec709) before matching, and the same conversion is composed into the
+// cube, so the LUT takes Apple Log code values in and gives the matched look out.
 
 import type { Frames } from './media.ts';
 
@@ -42,10 +45,52 @@ export function oklabToSrgb(L: number, a: number, b: number): Vec3 {
   return [toGam(clamp(R, 0, 1)), toGam(clamp(G, 0, 1)), toGam(clamp(B, 0, 1))];
 }
 
+type Pix = (r: number, g: number, b: number) => Vec3;
+
+// Apple Log Profile white paper (Rec.2020 primaries). OETF: P = c (R-R0)^2 for R0 <= R < Rt,
+// P = gamma log2(R + beta) + delta for R >= Rt, P = 0 below R0. Pt = c (Rt-R0)^2.
+const AL = { R0: -0.05641088, Rt: 0.01, c: 47.28711236, beta: 0.00964052, gamma: 0.08550479, delta: 0.69336945 };
+const AL_PT = AL.c * (AL.Rt - AL.R0) ** 2;
+
+/** Apple Log code value (0..1) to scene-linear Rec.2020 (0.18 = grey card). */
+export function appleLogToLinear(p: number): number {
+  if (p <= 0) return AL.R0;
+  if (p < AL_PT) return Math.sqrt(p / AL.c) + AL.R0;
+  return 2 ** ((p - AL.delta) / AL.gamma) - AL.beta;
+}
+
+const toRec709 = (c: number) => (c < 0.018 ? 4.5 * c : 1.099 * c ** 0.45 - 0.099);
+// Soft clip: untouched up to the knee, then rolls off toward 1 so highlights keep detail.
+const softClip = (x: number) => (x <= 0 ? 0 : x <= 0.7 ? x : 0.7 + 0.3 * Math.tanh((x - 0.7) / 0.3));
+const CODE_TO_LIN = Float64Array.from({ length: 256 }, (_, i) => appleLogToLinear(i / 255));
+
+/** Apple Log encoded RGB (0..1) to Rec.709 display RGB (0..1): inverse OETF, Rec.2020 -> Rec.709 matrix, soft clip, Rec.709 OETF. */
+export function appleLogToRec709(r: number, g: number, b: number): Vec3 {
+  const lin = (v: number) => appleLogToLinear(clamp(v, 0, 1));
+  const R = lin(r), G = lin(g), B = lin(b);
+  return [
+    toRec709(softClip(1.6605 * R - 0.5876 * G - 0.0728 * B)),
+    toRec709(softClip(-0.1246 * R + 1.1329 * G - 0.0083 * B)),
+    toRec709(softClip(-0.0182 * R - 0.1006 * G + 1.1187 * B)),
+  ];
+}
+
+/** Same as appleLogToRec709 for 8-bit codes, with the inverse OETF read from a table. */
+function appleLog8(r8: number, g8: number, b8: number): Vec3 {
+  const R = CODE_TO_LIN[r8]!, G = CODE_TO_LIN[g8]!, B = CODE_TO_LIN[b8]!;
+  return [
+    toRec709(softClip(1.6605 * R - 0.5876 * G - 0.0728 * B)),
+    toRec709(softClip(-0.1246 * R + 1.1329 * G - 0.0083 * B)),
+    toRec709(softClip(-0.0182 * R - 0.1006 * G + 1.1187 * B)),
+  ];
+}
+
+export type InputLog = 'none' | 'apple_log';
+
 export interface Samples { L: Float32Array; a: Float32Array; b: Float32Array }
 
 /** Oklab samples from frames, at most `max` pixels (evenly strided). */
-export function samplesFrom(f: Frames, max = 250000): Samples {
+export function samplesFrom(f: Frames, max = 250000, log: InputLog = 'none'): Samples {
   const total = f.frames.length * f.width * f.height;
   const step = Math.max(1, Math.floor(total / max));
   const n = Math.ceil(total / step);
@@ -54,7 +99,9 @@ export function samplesFrom(f: Frames, max = 250000): Samples {
   for (const fr of f.frames) {
     for (let p = 0; p < fr.length; p += 3, i++) {
       if (i % step !== 0 || k >= n) continue;
-      const [l, a, b] = srgbToOklab(fr[p]! / 255, fr[p + 1]! / 255, fr[p + 2]! / 255);
+      const [l, a, b] = log === 'apple_log'
+        ? srgbToOklab(...appleLog8(fr[p]!, fr[p + 1]!, fr[p + 2]!))
+        : srgbToOklab(fr[p]! / 255, fr[p + 1]! / 255, fr[p + 2]! / 255);
       L[k] = l; A[k] = a; B[k] = b; k++;
     }
   }
@@ -215,13 +262,14 @@ export function lookDistance(x: Stats, y: Stats): number {
   return Math.round(100 * Math.hypot(x.meanL - y.meanL, x.stdL - y.stdL, x.meanA - y.meanA, x.meanB - y.meanB, x.chroma - y.chroma) * 100) / 100;
 }
 
-export function cubeText(t: Transform, size = 33, title = 'resolve-free-mcp color match'): string {
+export function cubeText(t: Transform, size = 33, title = 'resolve-free-mcp color match', log: InputLog = 'none'): string {
+  const prep: Pix = log === 'apple_log' ? appleLogToRec709 : (r, g, b) => [r, g, b];
   const lines = [`TITLE "${title.replace(/"/g, '')}"`, `LUT_3D_SIZE ${size}`, 'DOMAIN_MIN 0.0 0.0 0.0', 'DOMAIN_MAX 1.0 1.0 1.0'];
   const n = size - 1;
   for (let bi = 0; bi < size; bi++) {
     for (let gi = 0; gi < size; gi++) {
       for (let ri = 0; ri < size; ri++) {
-        const [L, a, b] = srgbToOklab(ri / n, gi / n, bi / n);
+        const [L, a, b] = srgbToOklab(...prep(ri / n, gi / n, bi / n));
         const [r, g, bb] = oklabToSrgb(...t.apply(L, a, b));
         lines.push(`${r.toFixed(6)} ${g.toFixed(6)} ${bb.toFixed(6)}`);
       }
